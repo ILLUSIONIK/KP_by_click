@@ -1,0 +1,264 @@
+# sinap_client.py
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Set, Tuple
+from urllib.parse import urljoin
+
+import requests
+
+BASE_URL = "https://lk.sinap.ru"
+ASSETS_BASE = "https://synapse-production-assets.storage.yandexcloud.net"
+
+
+def _load_env_from_file() -> Dict[str, str]:
+    script_dir = Path(__file__).resolve().parent
+    env_file = script_dir / "env" / ".env"
+    if not env_file.exists():
+        raise RuntimeError(f"Файл env/.env не найден: {env_file}")
+
+    env: Dict[str, str] = {}
+    with env_file.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip()
+    return env
+
+
+_ENV = _load_env_from_file()
+SINAP_EMAIL = _ENV.get("SINAP_EMAIL")
+SINAP_PASSWORD = _ENV.get("SINAP_PASSWORD")
+if not SINAP_EMAIL or not SINAP_PASSWORD:
+    raise RuntimeError("В env/.env должны быть SINAP_EMAIL и SINAP_PASSWORD")
+
+
+def create_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/140.0.0.0 YaBrowser/25.10.0.0 Safari/537.36"
+            )
+        }
+    )
+    return s
+
+
+def login(session: requests.Session) -> int:
+    url = f"{BASE_URL}/api/v3/users/login"
+    params = {"client": "browser", "client_version": "1.0", "mode": "cookie"}
+    payload = {"email": SINAP_EMAIL, "password": SINAP_PASSWORD}
+    headers = {"Accept": "application/json", "Origin": BASE_URL, "Referer": f"{BASE_URL}/my/devcon/"}
+
+    r = session.post(url, params=params, json=payload, headers=headers)
+    if not r.ok:
+        raise RuntimeError(f"Login failed: {r.status_code} {r.text}")
+    data = r.json()
+    return int(data["result"]["user"]["id"])
+
+
+def parse_guid_from_input(tour_input: str) -> str:
+    s = (tour_input or "").strip()
+    if "tour/" in s:
+        after = s.split("tour/", 1)[1]
+        for sep in ["#", "?", "/"]:
+            if sep in after:
+                after = after.split(sep, 1)[0]
+        return after
+    if "#" in s:
+        s = s.split("#", 1)[0]
+    return s
+
+
+def get_tour_and_footage_by_guid(session: requests.Session, guid: str) -> Tuple[int, int]:
+    url = f"{BASE_URL}/api/v3/tours/{guid}"
+    params = {
+        "fields": "id,footage.id,footage_id,updated",
+        "client": "site.inside",
+        "client_version": "1.0",
+    }
+    headers = {"Accept": "application/json", "Referer": f"{BASE_URL}/tour/{guid}/edit/"}
+
+    r = session.get(url, params=params, headers=headers)
+    if not r.ok:
+        raise RuntimeError(f"Get tour failed: {r.status_code} {r.text}")
+
+    result = (r.json() or {}).get("result") or {}
+    tour_id = int(result.get("id") or 0)
+
+    footage_id = None
+    if isinstance(result.get("footage"), dict):
+        footage_id = result["footage"].get("id")
+    if not footage_id:
+        footage_id = result.get("footage_id")
+
+    if not tour_id or not footage_id:
+        raise RuntimeError(f"Не нашли tour_id/footage_id в ответе: {result}")
+
+    return tour_id, int(footage_id)
+
+
+def get_footage_meta(session: requests.Session, footage_id: int) -> dict:
+    url = f"{BASE_URL}/api/v3/footages/{footage_id}"
+    params = {"fields": "meta,type,user_id", "client": "site.inside", "client_version": "1.0"}
+    headers = {"Accept": "application/json, text/plain, */*"}
+
+    r = session.get(url, params=params, headers=headers)
+    if not r.ok:
+        raise RuntimeError(f"Get footage failed: {r.status_code} {r.text}")
+
+    meta = ((r.json() or {}).get("result") or {}).get("meta") or {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def get_floors_and_skyboxes(session: requests.Session, footage_id: int) -> Tuple[dict, dict]:
+    meta = get_footage_meta(session, footage_id)
+    floors = meta.get("floors") if isinstance(meta.get("floors"), dict) else {}
+    skyboxes = meta.get("skyboxes") if isinstance(meta.get("skyboxes"), dict) else {}
+    return floors, skyboxes
+
+
+def _iter_strings(obj: Any) -> Iterable[str]:
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        yield obj
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_strings(v)
+        return
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _iter_strings(v)
+        return
+
+
+def get_maps_base_url_for_footage(footage_id: int) -> str:
+    return f"{ASSETS_BASE}/footages/{int(footage_id)}/maps/"
+
+
+def extract_jpg_urls_from_meta(meta: dict, *, maps_base_url: str | None = None) -> List[str]:
+    if not isinstance(meta, dict):
+        return []
+
+    found: Set[str] = set()
+
+    def _add(s: str):
+        s2 = (s or "").strip()
+        if not s2:
+            return
+        low = s2.lower()
+        if not (low.endswith(".jpg") or low.endswith(".jpeg")):
+            return
+        if low.startswith("http://") or low.startswith("https://"):
+            found.add(s2)
+        elif maps_base_url:
+            found.add(urljoin(maps_base_url.rstrip("/") + "/", s2.lstrip("/")))
+        else:
+            found.add(s2)
+
+    floors = meta.get("floors") or {}
+    if isinstance(floors, dict):
+        for f in floors.values():
+            if isinstance(f, dict):
+                _add(f.get("big") or "")
+                _add(f.get("small") or "")
+        for s in _iter_strings(floors):
+            _add(s)
+
+    skyboxes = meta.get("skyboxes") or {}
+    if isinstance(skyboxes, dict):
+        for s in _iter_strings(skyboxes):
+            _add(s)
+
+    return sorted(found)
+
+
+def _normalize_maps_url(maps_base: str, val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+
+    low = s.lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        return s
+
+    if s.startswith("maps/"):
+        s = s[len("maps/") :]
+
+    if s.startswith("/"):
+        return urljoin(ASSETS_BASE, s)
+
+    return urljoin(maps_base.rstrip("/") + "/", s)
+
+
+def download_files(session: requests.Session, urls: List[str], out_dir: str) -> Dict[str, Any]:
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+    ok, failed = [], []
+    for url in urls:
+        try:
+            filename = url.split("?", 1)[0].rstrip("/").split("/")[-1]
+            if not filename:
+                raise RuntimeError("empty filename")
+
+            out_path = Path(out_dir) / filename
+
+            r = session.get(url, stream=True, timeout=60)
+            if not r.ok:
+                raise RuntimeError(f"HTTP {r.status_code}")
+
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+
+            ok.append({"url": url, "file": str(out_path)})
+        except Exception as e:
+            failed.append({"url": url, "error": str(e)})
+
+    return {"saved": ok, "failed": failed, "saved_count": len(ok), "failed_count": len(failed)}
+
+
+def download_floor_maps(session: requests.Session, footage_id: int, out_dir: str) -> Dict[str, Any]:
+    meta = get_footage_meta(session, footage_id)
+    floors = meta.get("floors") or {}
+    floors = floors if isinstance(floors, dict) else {}
+
+    maps_base = get_maps_base_url_for_footage(footage_id)
+
+    urls: List[str] = []
+    for f in floors.values():
+        if not isinstance(f, dict):
+            continue
+        big = f.get("big")
+        small = f.get("small")
+
+        if isinstance(big, str) and big.strip():
+            u = _normalize_maps_url(maps_base, big)
+            if u:
+                urls.append(u)
+
+        if isinstance(small, str) and small.strip():
+            u = _normalize_maps_url(maps_base, small)
+            if u:
+                urls.append(u)
+
+    return download_files(session, sorted(set(urls)), out_dir)
+
+
+def download_known_map_geometry(
+    session: requests.Session,
+    footage_id: int,
+    out_dir: str,
+    names: Tuple[str, ...] = ("LP.obj", "LP.mtl"),
+) -> Dict[str, Any]:
+    maps_base = get_maps_base_url_for_footage(footage_id)
+    urls = [urljoin(maps_base.rstrip("/") + "/", n) for n in names]
+    return download_files(session, urls, out_dir)

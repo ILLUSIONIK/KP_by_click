@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Minimap overlay picker (x,y,z)</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+
+<body>
+<div class="app">
+
+  <!-- LEFT -->
+  <div class="card">
+    <div class="title">1) Тур → floors + skyboxes + авто-карта</div>
+    <input id="tourUrl" type="text" placeholder="Вставь: https://lk.sinap.ru/tour/<guid>/" />
+
+    <div class="row">
+      <select id="floorId" style="flex:1; min-width:180px;">
+        <option value="">(авто-этаж)</option>
+      </select>
+      <button id="btnFetch">Получить</button>
+    </div>
+
+    <div class="muted">
+      Берём <b>floors</b> + <b>skyboxes</b> с бэка. Карту берём по <span class="pill">floor.big</span> (или small) через /api/maps_download.
+    </div>
+
+    <pre id="outParams">{}</pre>
+
+    <hr class="hr">
+
+    <div class="title">2) Результат клика (X/Y/Z)</div>
+    <div class="muted">X,Y считаем из клика по карте в координатах модели. Z берём у ближайшего skybox.</div>
+
+    <div class="grid3">
+      <input id="xOut" type="text" placeholder="x" />
+      <input id="yOut" type="text" placeholder="y" />
+      <input id="zOut" type="text" placeholder="z" />
+    </div>
+
+    <div class="grid3">
+      <button id="copyX" type="button" disabled>Copy X</button>
+      <button id="copyY" type="button" disabled>Copy Y</button>
+      <button id="copyZ" type="button" disabled>Copy Z</button>
+    </div>
+
+    <hr class="hr">
+
+    <div class="title">3) Опционально: ручные offset/scale (как в плеере)</div>
+    <div class="muted">Если нужно подогнать вручную — меняй и точки/клик пересчитаются.</div>
+
+    <div class="grid3">
+      <input id="offsetX" type="number" step="any" placeholder="offsetX (%)" />
+      <input id="offsetY" type="number" step="any" placeholder="offsetY (%)" />
+      <input id="scale"   type="number" step="any" placeholder="scale (%)" />
+    </div>
+
+    <div class="row">
+      <input id="big" type="text" placeholder="floor.big" readonly />
+    </div>
+
+    <hr class="hr">
+    <div class="title">4) Debug</div>
+    <pre id="outDebug">Нажми «Получить», затем кликни по карте.</pre>
+  </div>
+
+  <!-- RIGHT -->
+  <div class="stage">
+    <div class="stageTop">
+      <div id="imgInfo">Карта не загружена</div>
+      <div id="imgSrcInfo" style="opacity:.8; max-width:55%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+    </div>
+
+    <div class="canvasWrap" id="wrap">
+      <div class="placeholder" id="placeholder">
+        Нажми <b>«Получить»</b> слева — карта подхватится автоматически.
+      </div>
+      <img id="plan" alt="plan" />
+      <div class="marker" id="marker"></div>
+    </div>
+  </div>
+
+</div>
+
+<script defer src="{{ url_for('static', filename='app.state.js') }}"></script>
+
+<!-- api должен быть ДО dots -->
+<script defer src="{{ url_for('static', filename='app.api.js') }}"></script>
+
+<script defer src="{{ url_for('static', filename='app.transform.js') }}"></script>
+<script defer src="{{ url_for('static', filename='app.ui.js') }}"></script>
+
+<!-- dots использует api -->
+<script defer src="{{ url_for('static', filename='app.dots.js') }}"></script>
+
+<!-- events использует dots -->
+<script defer src="{{ url_for('static', filename='app.events.js') }}"></script>
+
+<!-- app.js самый последний -->
+<script defer src="{{ url_for('static', filename='app.js') }}"></script>
+
+
+</body>
+</html>
