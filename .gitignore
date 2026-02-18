@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+env/
+.venv/
+
+# IDE
+.idea/
+
+# Data / downloads (если не нужно в репо)
+downloads/
