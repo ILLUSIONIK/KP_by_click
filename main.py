@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, jsonify, request, render_template, send_from_directory
 from flask_cors import CORS
 
 from sinap_client import (
@@ -12,8 +12,12 @@ from sinap_client import (
     parse_guid_from_input,
     get_tour_and_footage_by_guid,
     get_floors_and_skyboxes,
+    get_footage_meta,
+    extract_jpg_urls_from_meta,
+    download_files,
     download_floor_maps,
-    ensure_lp_obj_present,  # <-- важно
+    get_maps_base_url_for_footage,
+    ensure_lp_obj_present,   # <-- NEW
 )
 
 from floor_uv_pick import parse_obj_uv_tris, pick_model_xy_to_uv
@@ -24,7 +28,7 @@ DOWNLOADS_DIR = BASE_DIR / "downloads"
 app = Flask(__name__, template_folder="templates", static_folder="static", static_url_path="/static")
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-_TRIS_CACHE: dict[str, list] = {}
+_TRIS_CACHE: dict[int, list] = {}
 
 
 @app.get("/")
@@ -71,9 +75,9 @@ def api_floors():
 @app.post("/api/maps_download")
 def api_maps_download():
     """
-    Качаем:
-      - планы этажей (maps)
-      - и LP.obj/LP.mtl (сначала maps, потом models) чтобы /api/dots_pixels работал.
+    1) Качаем планы этажей
+    2) Доп. jpg из meta
+    3) Обеспечиваем наличие LP.obj (maps -> models)
     """
     try:
         data = request.get_json(force=True) or {}
@@ -91,14 +95,26 @@ def api_maps_download():
         out_dir = DOWNLOADS_DIR / f"footage_{footage_id}" / "maps"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # карты этажей (из meta.floors)
-        maps_rep = download_floor_maps(session, footage_id, str(out_dir))
+        floor_report = download_floor_maps(session, footage_id, str(out_dir))
 
-        # геометрия (maps -> models -> meta)
-        geo_rep = ensure_lp_obj_present(session, footage_id, str(out_dir))
+        meta = get_footage_meta(session, footage_id)
+        maps_base = get_maps_base_url_for_footage(footage_id)
+        extra_urls = extract_jpg_urls_from_meta(meta, maps_base_url=maps_base)
+        extra_report = download_files(session, extra_urls, str(out_dir))
 
-        local_files = sorted([p.name for p in out_dir.glob("*.*")])
-        local_urls = [f"/downloads/footage_{footage_id}/maps/{name}" for name in local_files]
+        geo_report = ensure_lp_obj_present(session, footage_id, str(out_dir))
+
+        saved_files: Dict[str, Dict[str, Any]] = {}
+        for rep in (floor_report, extra_report):
+            for it in rep.get("saved", []):
+                name = Path(it["file"]).name
+                saved_files[name] = it
+
+        # добавим то, что реально лежит на диске (включая LP.obj/LP.mtl)
+        for p in sorted(out_dir.glob("*.*")):
+            saved_files.setdefault(p.name, {"file": str(p), "local": True})
+
+        local_urls = [f"/downloads/footage_{footage_id}/maps/{name}" for name in sorted(saved_files.keys())]
 
         return jsonify(
             {
@@ -106,8 +122,10 @@ def api_maps_download():
                 "tour_guid": guid,
                 "tour_id": tour_id,
                 "footage_id": footage_id,
-                "download_maps": maps_rep,
-                "download_geo": geo_rep,
+                "maps_base": maps_base,
+                "download_floor_maps": floor_report,
+                "download_extra_from_meta": extra_report,
+                "download_geo": geo_report,
                 "local_urls": local_urls,
                 "local_dir": str(out_dir),
             }
@@ -119,7 +137,8 @@ def api_maps_download():
 @app.post("/api/dots_pixels")
 def api_dots_pixels():
     """
-    Возвращает точки skybox в пикселях карты через UV-пикинг LP.obj.
+    Возвращает точки skybox в пикселях карты через UV.
+    Важно: возвращаем ok:true, иначе фронт не нарисует. :contentReference[oaicite:4]{index=4}
     """
     try:
         data = request.get_json(force=True) or {}
@@ -140,15 +159,15 @@ def api_dots_pixels():
 
         _, footage_id = get_tour_and_footage_by_guid(session, guid)
         floors, skyboxes = get_floors_and_skyboxes(session, footage_id)
-        if not floors:
+        if not floors or not isinstance(floors, dict):
             return jsonify({"ok": False, "error": "floors not found"}), 400
 
         if not floor_id:
             floor_id = sorted(floors.keys(), key=lambda x: int(x) if str(x).isdigit() else 10**9)[0]
 
         floor = floors.get(str(floor_id)) or {}
-        off = floor.get("offset")
-        sc = floor.get("scale")
+        off = floor.get("offset") if isinstance(floor, dict) else None
+        sc = floor.get("scale") if isinstance(floor, dict) else None
 
         off_x = float(off[0]) if isinstance(off, list) and len(off) >= 2 else 0.0
         off_y = float(off[1]) if isinstance(off, list) and len(off) >= 2 else 0.0
@@ -163,48 +182,48 @@ def api_dots_pixels():
         if not obj_path.exists():
             return jsonify({"ok": False, "error": f"LP.obj not found at {obj_path}", "geo": geo}), 500
 
-        cache_key = f"{footage_id}:{obj_path.name}"
-        tris = _TRIS_CACHE.get(cache_key)
+        tris = _TRIS_CACHE.get(int(footage_id))
         if tris is None:
             tris = parse_obj_uv_tris(str(obj_path))
-            _TRIS_CACHE[cache_key] = tris
+            _TRIS_CACHE[int(footage_id)] = tris
 
         dots = []
-        for sid, sb in (skyboxes or {}).items():
-            if not isinstance(sb, dict):
-                continue
-            if str(sb.get("floor") or "") != str(floor_id):
-                continue
-            pos = sb.get("pos")
-            if not (isinstance(pos, list) and len(pos) >= 2):
-                continue
+        if isinstance(skyboxes, dict):
+            for sid, sb in skyboxes.items():
+                if not isinstance(sb, dict):
+                    continue
+                if str(sb.get("floor") or "") != str(floor_id):
+                    continue
+                pos = sb.get("pos")
+                if not (isinstance(pos, list) and len(pos) >= 2):
+                    continue
 
-            mx = float(pos[0])
-            my = float(pos[1])
+                mx = float(pos[0])
+                my = float(pos[1])
 
-            uv = pick_model_xy_to_uv(tris, mx, my)
-            if not uv:
-                continue
+                uv = pick_model_xy_to_uv(tris, mx, my)
+                if not uv:
+                    continue
 
-            u, v, z_model, _tri_idx = uv
+                u, v, z_model, _tri_idx = uv
 
-            s = scale_percent / 100.0
-            u2 = (u - 0.5) * s + 0.5 + (off_x / 100.0)
-            v2 = (v - 0.5) * s + 0.5 + (off_y / 100.0)
+                s = scale_percent / 100.0
+                u2 = (u - 0.5) * s + 0.5 + (off_x / 100.0)
+                v2 = (v - 0.5) * s + 0.5 + (off_y / 100.0)
 
-            px = u2 * map_w
-            py = (1.0 - v2) * map_h
+                px = u2 * map_w
+                py = (1.0 - v2) * map_h
 
-            dots.append(
-                {
-                    "id": str(sid),
-                    "px": px,
-                    "py": py,
-                    "u": u2,
-                    "v": v2,
-                    "z": float(pos[2]) if len(pos) >= 3 else float(z_model),
-                }
-            )
+                dots.append(
+                    {
+                        "id": str(sid),
+                        "px": px,
+                        "py": py,
+                        "u": u2,
+                        "v": v2,
+                        "z": float(pos[2]) if len(pos) >= 3 else float(z_model),
+                    }
+                )
 
         return jsonify(
             {

@@ -138,7 +138,7 @@ def _iter_strings(obj: Any) -> Iterable[str]:
         return
 
 
-# ---- ASSETS BASE URLS ----
+# -------- assets base urls --------
 
 def get_maps_base_url_for_footage(footage_id: int) -> str:
     return f"{ASSETS_BASE}/footages/{int(footage_id)}/maps/"
@@ -168,16 +168,14 @@ def _normalize_assets_url(base: str, val: str) -> str:
     if s.startswith("/"):
         return urljoin(ASSETS_BASE, s)
 
-    # если пришло "maps/..." или "models/..." — подцепим от корня footages
+    # если дали "maps/xxx" или "models/xxx" — отрежем префикс и соберём относительно base
     if s.startswith("maps/") or s.startswith("models/"):
-        # base уже содержит /footages/<id>/..., но тут у нас нет id
-        # поэтому оставляем как относительное к base:
-        return urljoin(base.rstrip("/") + "/", s.split("/", 1)[1])
+        s = s.split("/", 1)[1]
 
     return urljoin(base.rstrip("/") + "/", s)
 
 
-# ---- DOWNLOAD UTILS ----
+# -------- download utils --------
 
 def download_files(session: requests.Session, urls: List[str], out_dir: str) -> Dict[str, Any]:
     Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -190,6 +188,8 @@ def download_files(session: requests.Session, urls: List[str], out_dir: str) -> 
                 raise RuntimeError("empty filename")
 
             out_path = Path(out_dir) / filename
+
+            # если уже есть — не качаем заново
             if out_path.exists() and out_path.stat().st_size > 0:
                 ok.append({"url": url, "file": str(out_path), "skipped": True})
                 continue
@@ -210,7 +210,7 @@ def download_files(session: requests.Session, urls: List[str], out_dir: str) -> 
     return {"saved": ok, "failed": failed, "saved_count": len(ok), "failed_count": len(failed)}
 
 
-# ---- MAPS (FLOORS) DOWNLOAD ----
+# -------- maps (floor images) --------
 
 def download_floor_maps(session: requests.Session, footage_id: int, out_dir: str) -> Dict[str, Any]:
     meta = get_footage_meta(session, footage_id)
@@ -237,7 +237,43 @@ def download_floor_maps(session: requests.Session, footage_id: int, out_dir: str
     return download_files(session, sorted(set(urls)), out_dir)
 
 
-# ---- GEOMETRY DOWNLOAD ----
+def extract_jpg_urls_from_meta(meta: dict, *, maps_base_url: str | None = None) -> List[str]:
+    if not isinstance(meta, dict):
+        return []
+    found: Set[str] = set()
+
+    def _add(s: str):
+        s2 = (s or "").strip()
+        if not s2:
+            return
+        low = s2.lower()
+        if not (low.endswith(".jpg") or low.endswith(".jpeg")):
+            return
+        if low.startswith("http://") or low.startswith("https://"):
+            found.add(s2)
+        elif maps_base_url:
+            found.add(urljoin(maps_base_url.rstrip("/") + "/", s2.lstrip("/")))
+        else:
+            found.add(s2)
+
+    floors = meta.get("floors") or {}
+    if isinstance(floors, dict):
+        for f in floors.values():
+            if isinstance(f, dict):
+                _add(f.get("big") or "")
+                _add(f.get("small") or "")
+        for s in _iter_strings(floors):
+            _add(s)
+
+    skyboxes = meta.get("skyboxes") or {}
+    if isinstance(skyboxes, dict):
+        for s in _iter_strings(skyboxes):
+            _add(s)
+
+    return sorted(found)
+
+
+# -------- geometry --------
 
 def download_known_geometry(
     session: requests.Session,
@@ -250,63 +286,13 @@ def download_known_geometry(
     return download_files(session, urls, out_dir)
 
 
-def extract_obj_mtl_urls_from_meta(meta: dict, *, maps_base_url: str, models_base_url: str) -> Tuple[List[str], List[str]]:
-    """
-    Вытаскивает любые .obj/.mtl, которые встречаются в meta.
-    Если строка содержит 'models/' — нормализуем относительно models_base_url,
-    если 'maps/' — относительно maps_base_url,
-    иначе пробуем обе базы (через ensure_lp_obj_present).
-    """
-    if not isinstance(meta, dict):
-        return [], []
-
-    objs: Set[str] = set()
-    mtls: Set[str] = set()
-
-    def _add(s: str):
-        s2 = (s or "").strip()
-        if not s2:
-            return
-        low = s2.lower()
-        if not (low.endswith(".obj") or low.endswith(".mtl")):
-            return
-
-        if low.startswith("http://") or low.startswith("https://"):
-            url = s2
-        else:
-            # если явно models/...
-            if "models/" in low:
-                url = _normalize_assets_url(models_base_url, s2)
-            elif "maps/" in low:
-                url = _normalize_assets_url(maps_base_url, s2)
-            else:
-                # неизвестно куда относится — попробуем как относительное к models_base (чаще правда там)
-                url = _normalize_assets_url(models_base_url, s2)
-
-        if low.endswith(".obj"):
-            objs.add(url)
-        else:
-            mtls.add(url)
-
-    for s in _iter_strings(meta):
-        _add(s)
-
-    def _sort_key(u: str):
-        name = u.split("?", 1)[0].split("/")[-1].lower()
-        return (0 if "lp" in name else 1, name)
-
-    return sorted(objs, key=_sort_key), sorted(mtls, key=_sort_key)
-
-
 def ensure_lp_obj_present(session: requests.Session, footage_id: int, out_dir: str) -> Dict[str, Any]:
     """
-    Гарантирует LP.obj в out_dir.
+    Гарантирует, что в out_dir будет LP.obj.
 
-    Логика:
     1) пробуем /maps/LP.obj
-    2) пробуем /models/LP.obj   <-- ВАЖНО (у тебя именно так)
-    3) если не вышло — ищем obj/mtl в meta и качаем
-    4) если скачался obj с другим именем — копируем его в LP.obj
+    2) пробуем /models/LP.obj   <-- твой случай
+    3) если obj скачался с другим именем — копируем в LP.obj
     """
     outp = Path(out_dir)
     outp.mkdir(parents=True, exist_ok=True)
@@ -324,9 +310,9 @@ def ensure_lp_obj_present(session: requests.Session, footage_id: int, out_dir: s
     report["steps"].append({"kind": "known_names_maps", **rep1})
     if lp_obj.exists() and lp_obj.stat().st_size > 0:
         report["ok"] = True
+        report["picked_base"] = "maps"
         report["lp_obj"] = str(lp_obj)
         report["lp_mtl_exists"] = lp_mtl.exists()
-        report["picked_base"] = "maps"
         return report
 
     # step 2: models
@@ -334,25 +320,12 @@ def ensure_lp_obj_present(session: requests.Session, footage_id: int, out_dir: s
     report["steps"].append({"kind": "known_names_models", **rep2})
     if lp_obj.exists() and lp_obj.stat().st_size > 0:
         report["ok"] = True
+        report["picked_base"] = "models"
         report["lp_obj"] = str(lp_obj)
         report["lp_mtl_exists"] = lp_mtl.exists()
-        report["picked_base"] = "models"
         return report
 
-    # step 3: search in meta for any obj/mtl
-    meta = get_footage_meta(session, footage_id)
-    obj_urls, mtl_urls = extract_obj_mtl_urls_from_meta(meta, maps_base_url=maps_base, models_base_url=models_base)
-    rep3 = download_files(session, obj_urls + mtl_urls, out_dir)
-    report["steps"].append(
-        {
-            "kind": "from_meta_any_obj_mtl",
-            "obj_urls_count": len(obj_urls),
-            "mtl_urls_count": len(mtl_urls),
-            **rep3,
-        }
-    )
-
-    # step 4: if any obj downloaded under another name -> copy to LP.obj
+    # step 3: любой *.obj в папке -> копия в LP.obj
     any_obj = None
     for p in sorted(outp.glob("*.obj")):
         if p.stat().st_size > 0:
@@ -361,11 +334,12 @@ def ensure_lp_obj_present(session: requests.Session, footage_id: int, out_dir: s
 
     if any_obj is not None:
         try:
-            if not lp_obj.exists() or lp_obj.stat().st_size == 0:
-                lp_obj.write_bytes(any_obj.read_bytes())
+            lp_obj.write_bytes(any_obj.read_bytes())
         except Exception as e:
             report["ok"] = False
-            report["error"] = f"downloaded obj exists ({any_obj.name}) but failed to copy to LP.obj: {e}"
+            report["error"] = f"failed to copy {any_obj.name} -> LP.obj: {e}"
+            report["lp_obj"] = str(lp_obj)
+            report["lp_mtl_exists"] = lp_mtl.exists()
             return report
 
     report["ok"] = bool(lp_obj.exists() and lp_obj.stat().st_size > 0)
